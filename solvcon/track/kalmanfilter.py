@@ -599,7 +599,7 @@ def main():
     import ssl
     import matplotlib.pyplot as plt
 
-    from modmesh.track import dataset as dataset_mod
+    from solvcon.track import dataset as dataset_mod
 
     ssl._create_default_https_context = ssl._create_stdlib_context
     dataset_obj = dataset_mod.NasaDataset(
