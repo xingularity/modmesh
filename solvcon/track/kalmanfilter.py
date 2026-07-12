@@ -272,9 +272,7 @@ class InertialKalmanFilter:
             self.lever_arm = np.asarray(
                 lever_arm, dtype=float,
             ).reshape(3).copy()
-        # Previous-step body-frame angular rate, used to approximate the
-        # tangential (Euler) lever-arm acceleration alpha x l over each
-        # interval. 
+
         self._prev_omega_body = None
 
         # Bake the dt-dependent linear pieces of the strapdown dynamics
@@ -519,36 +517,18 @@ def _figure_path(prefix):
     return pathlib.Path(f"{prefix}_kf_predict.png")
 
 
-def main(argv=None):
+def _predict_flight():
     """
-    Load IMU and ground-truth data, run KF predict, and plot the results.
+    Load the BODDL-TP dataset, run KF predict, and evaluate errors.
 
-    :param argv: Command-line arguments; ``None`` uses ``sys.argv``.
-    :type argv: list[str] or None
+    :return: Tuple ``(pred_t, pred_p, pred_v, gt_t, gt_p, gt_v,
+        err_p)``.  Times are seconds since the first ground-truth
+        event; positions and velocities are ECEF arrays with one row
+        per sample; ``err_p`` holds the per-axis position error on the
+        ground-truth timestamps.
+    :rtype: tuple[numpy.ndarray, ...]
     """
-    import argparse
     import ssl
-
-    parser = argparse.ArgumentParser(
-        description="Kalman-filter predict baseline on the BODDL-TP "
-                    "Flight 1 dataset",
-    )
-    parser.add_argument(
-        "--save-fig-prefix",
-        default=None,
-        help="path plus file-name prefix for saving the results figure; "
-             "the fixed name 'kf_predict.png' is appended verbatim, so "
-             "'/tmp/run1_' gives /tmp/run1_kf_predict.png and '/tmp/out/' "
-             "gives /tmp/out/kf_predict.png; when omitted the figure is "
-             "shown in a window instead",
-    )
-    args = parser.parse_args(argv)
-
-    import matplotlib
-    if args.save_fig_prefix is not None:
-        # Agg renders without a display, so saving works headlessly.
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
     from solvcon.track import dataset as dataset_mod
 
@@ -595,7 +575,6 @@ def main(argv=None):
     gt_p0, gt_v0 = _gt_pos_vel(gt_start)
     gt_p = [gt_p0]
     gt_v = [gt_v0]
-    err_p = [kf.position - gt_p0]
 
     for ev in dataset_obj.events:
         if ev.timestamp < gt_start.timestamp:
@@ -611,9 +590,6 @@ def main(argv=None):
             gt_t.append(ev.timestamp * 1.0e-9 - t0)
             gt_p.append(p)
             gt_v.append(v)
-            # Error sampled at the ground-truth event against the state
-            # from the most recent IMU predict; no interpolation.
-            err_p.append(kf.position - p)
 
     pred_t = np.asarray(pred_t)
     pred_p = np.asarray(pred_p)
@@ -621,8 +597,50 @@ def main(argv=None):
     gt_t = np.asarray(gt_t)
     gt_p = np.asarray(gt_p)
     gt_v = np.asarray(gt_v)
-    err_p = np.asarray(err_p)
-    err_p_mag = np.linalg.norm(err_p, axis=1)
+
+    # Interpolation so the error is evaluated at the same
+    # instants as the ground-truth samples.
+    pred_p_on_gt = np.column_stack([
+        np.interp(gt_t, pred_t, pred_p[:, i]) for i in range(3)
+    ])
+    err_p = pred_p_on_gt - gt_p
+
+    return pred_t, pred_p, pred_v, gt_t, gt_p, gt_v, err_p
+
+
+def main(argv=None):
+    """
+    Parse command-line arguments, run the KF predict through
+    :func:`_predict_flight`, and plot the results.
+
+    :param argv: Command-line arguments; ``None`` uses ``sys.argv``.
+    :type argv: list[str] or None
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Kalman-filter predict baseline on the BODDL-TP "
+                    "Flight 1 dataset",
+    )
+    parser.add_argument(
+        "--save-fig-prefix",
+        default=None,
+        help="path plus file-name prefix for saving the results figure; "
+             "the fixed name 'kf_predict.png' is appended verbatim, so "
+             "'/tmp/run1_' gives /tmp/run1_kf_predict.png and '/tmp/out/' "
+             "gives /tmp/out/kf_predict.png; when omitted the figure is "
+             "shown in a window instead",
+    )
+    args = parser.parse_args(argv)
+
+    import matplotlib
+    if args.save_fig_prefix is not None:
+        # Agg renders without a display, so saving works headlessly.
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    (pred_t, pred_p, pred_v, gt_t, gt_p, gt_v,
+     err_p) = _predict_flight()
 
     fig, axes = plt.subplots(3, 3, figsize=(16, 9), sharex=True)
     axis_names = ("X", "Y", "Z")
@@ -659,14 +677,6 @@ def main(argv=None):
         axes[i, 2].set_ylabel(f"err p_{name} (m)")
         axes[i, 2].grid(True)
         axes[i, 2].legend(loc="best", fontsize=8)
-
-    # Overlay the total 3-D position error magnitude on the X-error panel
-    # so the overall trend is visible alongside per-axis behavior.
-    ax_mag = axes[0, 2].twinx()
-    ax_mag.plot(gt_t, err_p_mag, "m--", linewidth=0.7, label="|err p|")
-    ax_mag.set_ylabel("|err p| (m)", color="m")
-    ax_mag.tick_params(axis="y", labelcolor="m")
-    ax_mag.legend(loc="lower right", fontsize=8)
 
     axes[0, 0].set_title("ECEF position")
     axes[0, 1].set_title("ECEF velocity")
