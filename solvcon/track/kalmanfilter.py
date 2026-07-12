@@ -25,34 +25,11 @@
 # EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """
-Kalman filter predict (time-update) step for strapdown inertial navigation
-in the Earth-centered Earth-fixed (ECEF) frame, built on top of the C++
-``modmesh.KalmanFilterFp64`` class.
+Kalman filter for strapdown inertial navigation in the Earth-centered
+Earth-fixed (ECEF) frame.
 
 This module is tailored to the Blue Origin Deorbit, Descent, and Landing
 Tipping Point (BODDL-TP) NASA dataset:
-
-* Position ``p`` and velocity ``v`` are expressed in the ECEF frame, in
-  meters and meters per second.
-* Attitude is represented by a unit quaternion ``q`` that rotates vectors
-  from the vehicle center-of-navigation (CON) body frame to ECEF.  The
-  Breckenridge convention (``i^2 = j^2 = k^2 = -1``, ``ijk = +1``) is used
-  with the scalar component stored last: ``q = [q_v0, q_v1, q_v2, q_s]``.
-* IMU inputs are the integrated delta-velocity and delta-angle of the DLC
-  IMU over one sampling interval, both in body coordinates.
-
-The underlying C++ filter is linear -- it evolves the state as
-``x_{k+1} = F x_k + B u_k`` with a fixed ``F`` and ``B``.  ``dt`` is
-supplied at construction (the BODDL-TP DLC IMU runs at a constant rate),
-so the strapdown dynamics split cleanly:
-
-* dt-dependent **linear** pieces -- translation ``v*dt``, Coriolis
-  ``-2 omega_ie x v * dt``, and the linear part of the centrifugal
-  acceleration ``[omega_e^2 p_x, omega_e^2 p_y, 0] * dt`` -- are baked
-  into ``F`` once at construction time;
-* the residual state-dependent pieces -- gravity (J2), the
-  body-to-ECEF specific-force rotation, and the quaternion increment --
-  are computed each step and packed into ``u``.
 
 The propagated state vector is
 
@@ -60,6 +37,8 @@ The propagated state vector is
 
 and the covariance is the 10x10 covariance of this same state.
 """
+
+import pathlib
 
 import numpy as np
 
@@ -90,13 +69,6 @@ WGS84_SEMI_MAJOR = 6378137.0
 WGS84_J2 = 1.0826267e-3
 """WGS-84 second zonal harmonic (dimensionless)."""
 
-
-# BODDL-TP Flight 1 DLC IMU mounting alignment, taken verbatim from the
-# dataset README ("att_dcm_CON_IMU").  The DLC IMU sensor frame is rotated
-# relative to the vehicle center-of-navigation (CON) frame, so the raw
-# delta-velocity and delta-angle vectors expressed in the IMU sensor frame
-# must be rotated into CON before they can be fed to a filter whose
-# quaternion (``truth_quat_CON2ECEF``) is defined CON-to-ECEF.
 DLC_IMU_DCM_CON_IMU = np.array([
     [-0.2477, -0.1673,  0.9543],
     [-0.0478,  0.9859,  0.1604],
@@ -104,16 +76,8 @@ DLC_IMU_DCM_CON_IMU = np.array([
 ])
 """DCM that rotates a vector in the DLC IMU frame into the CON frame."""
 
-
-# BODDL-TP Flight 1 DLC IMU lever-arm vector, taken verbatim from the
-# dataset README ("pos_IMU_from_CON_in_CON").  This is the position of the
-# IMU sensor relative to CON, expressed in the CON frame.  Because the IMU
-# is offset from CON (dominantly ~1.4 m along -Z_CON), it senses
-# additional tangential and centripetal accelerations whenever the
-# vehicle rotates -- the so-called "lever arm" effect.
 DLC_IMU_LEVER_ARM_CON = np.array([-0.08035, 0.28390, -1.42333])
 """Position of the DLC IMU in the CON frame, relative to CON (m)."""
-
 
 STATE_DIM = 10
 CONTROL_DIM = 10
@@ -310,19 +274,11 @@ class InertialKalmanFilter:
             ).reshape(3).copy()
         # Previous-step body-frame angular rate, used to approximate the
         # tangential (Euler) lever-arm acceleration alpha x l over each
-        # interval.  Held as ``None`` until the first predict so the first
-        # sample assumes alpha = 0.
+        # interval. 
         self._prev_omega_body = None
 
         # Bake the dt-dependent linear pieces of the strapdown dynamics
-        # into F now that dt is fixed:
-        #   * translation       p_dot = v             -> F[0:3, 3:6] += dt I
-        #   * Coriolis          v_dot += -2 omega x v -> F[3:6, 3:6] += -2 [omega]_x dt   # noqa: E501
-        #   * centrifugal (lin) v_dot += [omega^2 p_x, omega^2 p_y, 0]
-        #                                            -> F[3:6, 0:3] += diag dt
-        # Everything left in u is state-dependent: gravity, the
-        # body-to-ECEF specific-force rotation, and the quaternion
-        # increment.
+        # into F now that dt is fixed
         f_matrix = np.eye(STATE_DIM)
         f_matrix[0:3, 3:6] = dt * np.eye(3)
         omega_ie_skew = np.array([
@@ -337,10 +293,6 @@ class InertialKalmanFilter:
         self._f_matrix = f_matrix
         self._b_matrix = np.eye(STATE_DIM, CONTROL_DIM)
 
-        # A 1x10 zero placeholder H keeps the C++ constructor satisfied;
-        # the update step is never invoked by this wrapper.  It is built
-        # from a shape rather than a numpy array because SimpleArray
-        # rejects numpy arrays that have a unit-sized dimension (#603).
         h_sa = SimpleArrayFloat64([1, STATE_DIM])
 
         self.filter = KalmanFilterFp64(
@@ -424,30 +376,6 @@ class InertialKalmanFilter:
         """
         Run one predict step using IMU delta-velocity and delta-angle.
 
-        ``dt`` is fixed by the constructor; the dt-dependent linear
-        pieces of the strapdown dynamics (``v*dt``, Coriolis, linear
-        centrifugal) are already encoded in ``F``.  This method computes
-        only the residual state-dependent pieces and packs them into
-        ``u``:
-
-            u[0:3] = 0.5 * dt * (dv_ecef + g * dt)
-            u[3:6] = dv_ecef + g * dt
-            u[6:10] = q_k (x) dq(delta_theta_eb_body) - q_k
-
-        where ``dv_ecef = R_b^e(q_k) @ delta_vel_body`` is the integrated
-        specific force rotated into ECEF, ``g`` is the gravity model
-        evaluated at ``p_k``, and
-        ``delta_theta_eb_body = delta_angle_body - R_e^b @ omega_ie * dt``
-        is the body-frame rotation increment relative to ECEF.  The full
-        update ``x_{k+1} = F x_k + B u_k`` then produces
-
-            p -> p + v*dt + 0.5 * a_nl * dt^2
-            v -> v - 2 omega x v * dt + [centrifugal] * dt + a_nl * dt
-            q -> q (x) dq
-
-        which is the ECEF strapdown mechanization with gravity, Coriolis,
-        and (optionally) centrifugal acceleration.
-
         :param delta_vel_body: Integrated specific force over ``dt`` in the
             body frame (m/s), shape ``(3,)``.
         :type delta_vel_body: numpy.ndarray
@@ -461,13 +389,7 @@ class InertialKalmanFilter:
         delta_vel_body = np.asarray(delta_vel_body, dtype=float).reshape(3)
         delta_angle_body = np.asarray(delta_angle_body, dtype=float).reshape(3)
 
-        # Lever-arm correction: convert the IMU's at-IMU-position specific
-        # force integral into the equivalent integral at CON.  The mean
-        # angular rate over the interval is delta_angle / dt; the change
-        # in angular rate (used for the tangential term) is approximated
-        # by finite differencing against the previous interval.  Angular
-        # rate itself is identical for every point on a rigid body, so no
-        # correction is applied to delta_angle_body.
+        # Lever-arm correction
         omega = delta_angle_body / dt
         if np.any(self.lever_arm):
             if self._prev_omega_body is None:
@@ -494,7 +416,8 @@ class InertialKalmanFilter:
         dv_grav = dv_ecef + g * dt
 
         delta_theta_eb_body = delta_angle_body - dcm_eb @ omega_ie * dt
-        dq = rotvec_to_quat(delta_theta_eb_body)
+
+        dq = rotvec_to_quat(-delta_theta_eb_body)
         q_new = quat_multiply(q_k, dq)
         q_new /= np.linalg.norm(q_new)
 
@@ -583,20 +506,48 @@ def _gt_pos_vel(gt_event):
     return p, v
 
 
-def main():
+def _figure_path(prefix):
+    """
+    Build the PNG output path by appending the fixed figure file name
+    ``kf_predict.png`` to the user-supplied path-and-file-name prefix.
+
+    :param prefix: Output directory path plus file-name prefix.
+    :type prefix: str
+    :return: Path of the PNG file to write.
+    :rtype: pathlib.Path
+    """
+    return pathlib.Path(f"{prefix}_kf_predict.png")
+
+
+def main(argv=None):
     """
     Load IMU and ground-truth data, run KF predict, and plot the results.
 
-    The first ground-truth event seeds ``[p, v, q]`` for the filter.
-    ``dt`` is sampled once from the first two IMU events after
-    ``gt_start`` and passed to :class:`InertialKalmanFilter`, which
-    instantiates the C++ filter exactly once with the dt-dependent
-    linear couplings baked into ``F``.  The filter is then propagated
-    through every IMU sample.  The predicted position and velocity in
-    ECEF are plotted against the ground-truth samples encountered along
-    the timeline.
+    :param argv: Command-line arguments; ``None`` uses ``sys.argv``.
+    :type argv: list[str] or None
     """
+    import argparse
     import ssl
+
+    parser = argparse.ArgumentParser(
+        description="Kalman-filter predict baseline on the BODDL-TP "
+                    "Flight 1 dataset",
+    )
+    parser.add_argument(
+        "--save-fig-prefix",
+        default=None,
+        help="path plus file-name prefix for saving the results figure; "
+             "the fixed name 'kf_predict.png' is appended verbatim, so "
+             "'/tmp/run1_' gives /tmp/run1_kf_predict.png and '/tmp/out/' "
+             "gives /tmp/out/kf_predict.png; when omitted the figure is "
+             "shown in a window instead",
+    )
+    args = parser.parse_args(argv)
+
+    import matplotlib
+    if args.save_fig_prefix is not None:
+        # Agg renders without a display, so saving works headlessly.
+        matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     from solvcon.track import dataset as dataset_mod
@@ -617,11 +568,7 @@ def main():
     if gt_start is None:
         raise RuntimeError("dataset contains no ground-truth events")
 
-    # ``dt`` is fixed across the run -- the DLC IMU is nominally 50 Hz
-    # and its inter-sample gap is constant to within numerical noise.
-    # Sample it once from the first two IMU events at or after
-    # ``gt_start`` so we can hand it to the filter constructor, which
-    # then bakes the dt-dependent linear couplings into ``F``.
+    # assuming ``dt`` is fixed across the run
     imu_ts_after_start = [
         ev.timestamp for ev in dataset_obj.events
         if ev.source == "imu" and ev.timestamp >= gt_start.timestamp
@@ -648,6 +595,7 @@ def main():
     gt_p0, gt_v0 = _gt_pos_vel(gt_start)
     gt_p = [gt_p0]
     gt_v = [gt_v0]
+    err_p = [kf.position - gt_p0]
 
     for ev in dataset_obj.events:
         if ev.timestamp < gt_start.timestamp:
@@ -663,6 +611,9 @@ def main():
             gt_t.append(ev.timestamp * 1.0e-9 - t0)
             gt_p.append(p)
             gt_v.append(v)
+            # Error sampled at the ground-truth event against the state
+            # from the most recent IMU predict; no interpolation.
+            err_p.append(kf.position - p)
 
     pred_t = np.asarray(pred_t)
     pred_p = np.asarray(pred_p)
@@ -670,13 +621,7 @@ def main():
     gt_t = np.asarray(gt_t)
     gt_p = np.asarray(gt_p)
     gt_v = np.asarray(gt_v)
-
-    # Interpolate predicted position to ground-truth timestamps so the
-    # per-axis error and the magnitude share a common time base.
-    pred_p_on_gt = np.column_stack([
-        np.interp(gt_t, pred_t, pred_p[:, i]) for i in range(3)
-    ])
-    err_p = pred_p_on_gt - gt_p
+    err_p = np.asarray(err_p)
     err_p_mag = np.linalg.norm(err_p, axis=1)
 
     fig, axes = plt.subplots(3, 3, figsize=(16, 9), sharex=True)
@@ -731,7 +676,14 @@ def main():
     axes[2, 2].set_xlabel("time since first ground-truth (s)")
     fig.suptitle("KF predict vs. NASA ground truth")
     fig.tight_layout()
-    plt.show()
+
+    if args.save_fig_prefix is None:
+        plt.show()
+    else:
+        out = _figure_path(args.save_fig_prefix)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=150)
+        print(f"saved figure to {out}")
 
 
 if __name__ == "__main__":
