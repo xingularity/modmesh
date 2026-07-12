@@ -38,6 +38,8 @@ The propagated state vector is
 and the covariance is the 10x10 covariance of this same state.
 """
 
+import pathlib
+
 import numpy as np
 
 from .. import SimpleArrayFloat64
@@ -49,6 +51,8 @@ __all__ = [
     "WGS84_GM",
     "WGS84_SEMI_MAJOR",
     "WGS84_J2",
+    "DLC_IMU_DCM_CON_IMU",
+    "DLC_IMU_LEVER_ARM_CON",
     "InertialKalmanFilter",
 ]
 
@@ -64,6 +68,18 @@ WGS84_SEMI_MAJOR = 6378137.0
 
 WGS84_J2 = 1.0826267e-3
 """WGS-84 second zonal harmonic (dimensionless)."""
+
+DLC_IMU_DCM_CON_IMU = np.array([
+    [-0.2477, -0.1673,  0.9543],
+    [-0.0478,  0.9859,  0.1604],
+    [-0.9677, -0.0059, -0.2522],
+], dtype='float64')
+"""DCM that rotates a vector in the DLC IMU frame into the CON frame."""
+
+DLC_IMU_LEVER_ARM_CON = np.array(
+    [-0.08035, 0.28390, -1.42333], dtype='float64',
+)
+"""Position of the DLC IMU in the CON frame, relative to CON (m)."""
 
 STATE_DIM = 10
 CONTROL_DIM = 10
@@ -423,5 +439,273 @@ class InertialKalmanFilter:
 
         self.filter.predict(SimpleArrayFloat64(array=u))
         return self.state
+
+
+def _initial_state_from_event(gt_event):
+    """
+    Build a 10-element state vector from a ground-truth event.
+
+    :param gt_event: Ground-truth event reference.
+    :type gt_event: modmesh.track.dataset.EventReference
+    :return: Initial state ``[p (3), v (3), q (4)]``.
+    :rtype: numpy.ndarray
+    """
+    data = gt_event.data
+    return np.array([
+        data["truth_pos_CON_ECEF_ECEF_M[1]"],
+        data["truth_pos_CON_ECEF_ECEF_M[2]"],
+        data["truth_pos_CON_ECEF_ECEF_M[3]"],
+        data["truth_vel_CON_ECEF_ECEF_MpS[1]"],
+        data["truth_vel_CON_ECEF_ECEF_MpS[2]"],
+        data["truth_vel_CON_ECEF_ECEF_MpS[3]"],
+        data["truth_quat_CON2ECEF[1]"],
+        data["truth_quat_CON2ECEF[2]"],
+        data["truth_quat_CON2ECEF[3]"],
+        data["truth_quat_CON2ECEF[4]"],
+    ], dtype='float64')
+
+
+def _imu_increments(imu_event):
+    """
+    Extract delta-velocity and delta-angle vectors from an IMU event and
+    rotate them from the DLC IMU sensor frame into the vehicle CON frame.
+
+    :param imu_event: IMU event reference.
+    :type imu_event: modmesh.track.dataset.EventReference
+    :return: Tuple ``(delta_vel_con, delta_angle_con)`` expressed in CON.
+    :rtype: tuple[numpy.ndarray, numpy.ndarray]
+    """
+    data = imu_event.data
+    dv_imu = np.array([
+        data["DATA_DELTA_VEL[1]"],
+        data["DATA_DELTA_VEL[2]"],
+        data["DATA_DELTA_VEL[3]"],
+    ], dtype='float64')
+    da_imu = np.array([
+        data["DATA_DELTA_ANGLE[1]"],
+        data["DATA_DELTA_ANGLE[2]"],
+        data["DATA_DELTA_ANGLE[3]"],
+    ], dtype='float64')
+    dv = DLC_IMU_DCM_CON_IMU @ dv_imu
+    da = DLC_IMU_DCM_CON_IMU @ da_imu
+    return dv, da
+
+
+def _gt_pos_vel(gt_event):
+    """
+    Extract ground-truth position and velocity vectors from an event.
+
+    :param gt_event: Ground-truth event reference.
+    :type gt_event: modmesh.track.dataset.EventReference
+    :return: Tuple ``(position, velocity)`` in ECEF.
+    :rtype: tuple[numpy.ndarray, numpy.ndarray]
+    """
+    data = gt_event.data
+    p = np.array([
+        data["truth_pos_CON_ECEF_ECEF_M[1]"],
+        data["truth_pos_CON_ECEF_ECEF_M[2]"],
+        data["truth_pos_CON_ECEF_ECEF_M[3]"],
+    ], dtype='float64')
+    v = np.array([
+        data["truth_vel_CON_ECEF_ECEF_MpS[1]"],
+        data["truth_vel_CON_ECEF_ECEF_MpS[2]"],
+        data["truth_vel_CON_ECEF_ECEF_MpS[3]"],
+    ], dtype='float64')
+    return p, v
+
+
+def _figure_path(prefix):
+    """
+    Build the PNG output path by appending the fixed suffix
+    ``_kf_predict.png`` to the user-supplied path-and-file-name prefix.
+
+    :param prefix: Output directory path plus file-name prefix.
+    :type prefix: str
+    :return: Path of the PNG file to write.
+    :rtype: pathlib.Path
+    """
+    return pathlib.Path(f"{prefix}_kf_predict.png")
+
+
+def _predict_flight():
+    """
+    Load the BODDL-TP dataset, run KF predict, and evaluate errors.
+
+    :return: Tuple ``(pred_t, pred_p, pred_v, gt_t, gt_p, gt_v,
+        err_p)``.  Times are seconds since the first ground-truth
+        event; positions and velocities are ECEF arrays with one row
+        per sample; ``err_p`` holds the per-axis position error on the
+        ground-truth timestamps.
+    :rtype: tuple[numpy.ndarray, ...]
+    """
+    import ssl
+
+    from solvcon.track import dataset as dataset_mod
+
+    ssl._create_default_https_context = ssl._create_stdlib_context
+    dataset_obj = dataset_mod.NasaDataset(
+        "https://techport.nasa.gov/api/file/presignedUrl/380503",
+        "DDL-F1_Dataset-20201013.zip",
+    )
+    dataset_obj.download()
+    dataset_obj.extract()
+    dataset_obj.load()
+
+    gt_start = next(
+        (ev for ev in dataset_obj.events if ev.source == "ground_truth"),
+        None,
+    )
+    if gt_start is None:
+        raise RuntimeError("dataset contains no ground-truth events")
+
+    # assuming ``dt`` is fixed across the run
+    imu_ts_after_start = [
+        ev.timestamp for ev in dataset_obj.events
+        if ev.source == "imu" and ev.timestamp >= gt_start.timestamp
+    ]
+    if len(imu_ts_after_start) < 2:
+        raise RuntimeError(
+            "need at least two IMU events after gt_start to fix dt"
+        )
+    dt = (imu_ts_after_start[1] - imu_ts_after_start[0]) * 1.0e-9
+    if dt <= 0.0:
+        raise RuntimeError("non-positive dt from the first two IMU samples")
+
+    kf = InertialKalmanFilter(
+        initial_state=_initial_state_from_event(gt_start),
+        dt=dt,
+        lever_arm=DLC_IMU_LEVER_ARM_CON,
+    )
+
+    t0 = gt_start.timestamp * 1.0e-9
+    pred_t = [0.0]
+    pred_p = [kf.position.copy()]
+    pred_v = [kf.velocity.copy()]
+    gt_t = [0.0]
+    gt_p0, gt_v0 = _gt_pos_vel(gt_start)
+    gt_p = [gt_p0]
+    gt_v = [gt_v0]
+
+    for ev in dataset_obj.events:
+        if ev.timestamp < gt_start.timestamp:
+            continue
+        if ev.source == "imu":
+            dv, da = _imu_increments(ev)
+            kf.predict(dv, da)
+            pred_t.append(ev.timestamp * 1.0e-9 - t0)
+            pred_p.append(kf.position.copy())
+            pred_v.append(kf.velocity.copy())
+        elif ev.source == "ground_truth" and ev is not gt_start:
+            p, v = _gt_pos_vel(ev)
+            gt_t.append(ev.timestamp * 1.0e-9 - t0)
+            gt_p.append(p)
+            gt_v.append(v)
+
+    pred_t = np.asarray(pred_t, dtype='float64')
+    pred_p = np.asarray(pred_p, dtype='float64')
+    pred_v = np.asarray(pred_v, dtype='float64')
+    gt_t = np.asarray(gt_t, dtype='float64')
+    gt_p = np.asarray(gt_p, dtype='float64')
+    gt_v = np.asarray(gt_v, dtype='float64')
+
+    # Interpolation so the error is evaluated at the same
+    # instants as the ground-truth samples.
+    pred_p_on_gt = np.column_stack([
+        np.interp(gt_t, pred_t, pred_p[:, i]) for i in range(3)
+    ])
+    err_p = pred_p_on_gt - gt_p
+
+    return pred_t, pred_p, pred_v, gt_t, gt_p, gt_v, err_p
+
+
+def main(argv=None):
+    """
+    Parse command-line arguments, run the KF predict through
+    :func:`_predict_flight`, and plot the results.
+
+    :param argv: Command-line arguments; ``None`` uses ``sys.argv``.
+    :type argv: list[str] or None
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Kalman-filter predict baseline on the BODDL-TP "
+                    "Flight 1 dataset",
+    )
+    parser.add_argument(
+        "--save-fig-prefix",
+        default=None,
+        help="path plus file-name prefix for saving the results figure; "
+             "the fixed suffix '_kf_predict.png' is appended, so "
+             "'/tmp/run1' gives /tmp/run1_kf_predict.png; when omitted "
+             "the figure is shown in a window instead",
+    )
+    args = parser.parse_args(argv)
+
+    import matplotlib
+    if args.save_fig_prefix is not None:
+        # Agg renders without a display, so saving works headlessly.
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    (pred_t, pred_p, pred_v, gt_t, gt_p, gt_v,
+     err_p) = _predict_flight()
+
+    fig, axes = plt.subplots(3, 3, figsize=(16, 9), sharex=True)
+    axis_names = ("X", "Y", "Z")
+    for i, name in enumerate(axis_names):
+        axes[i, 0].plot(
+            gt_t, gt_p[:, i],
+            "k.", markersize=2, label="ground truth",
+        )
+        axes[i, 0].plot(
+            pred_t, pred_p[:, i],
+            "b-", linewidth=0.7, label="KF predict",
+        )
+        axes[i, 0].set_ylabel(f"p_{name} (m)")
+        axes[i, 0].grid(True)
+        axes[i, 0].legend(loc="best", fontsize=8)
+
+        axes[i, 1].plot(
+            gt_t, gt_v[:, i],
+            "k.", markersize=2, label="ground truth",
+        )
+        axes[i, 1].plot(
+            pred_t, pred_v[:, i],
+            "r-", linewidth=0.7, label="KF predict",
+        )
+        axes[i, 1].set_ylabel(f"v_{name} (m/s)")
+        axes[i, 1].grid(True)
+        axes[i, 1].legend(loc="best", fontsize=8)
+
+        axes[i, 2].plot(
+            gt_t, err_p[:, i],
+            "g-", linewidth=0.7, label=f"err p_{name}",
+        )
+        axes[i, 2].axhline(0.0, color="k", linewidth=0.5)
+        axes[i, 2].set_ylabel(f"err p_{name} (m)")
+        axes[i, 2].grid(True)
+        axes[i, 2].legend(loc="best", fontsize=8)
+
+    axes[0, 0].set_title("ECEF position")
+    axes[0, 1].set_title("ECEF velocity")
+    axes[0, 2].set_title("Position error (predict - truth)")
+    axes[2, 0].set_xlabel("time since first ground-truth (s)")
+    axes[2, 1].set_xlabel("time since first ground-truth (s)")
+    axes[2, 2].set_xlabel("time since first ground-truth (s)")
+    fig.suptitle("KF predict vs. NASA ground truth")
+    fig.tight_layout()
+
+    if args.save_fig_prefix is None:
+        plt.show()
+    else:
+        out = _figure_path(args.save_fig_prefix)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=150)
+        print(f"saved figure to {out}")
+
+
+if __name__ == "__main__":
+    main()
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

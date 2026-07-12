@@ -2,6 +2,7 @@
 # BSD 3-Clause License, see COPYING
 
 
+import pathlib
 import unittest
 
 import numpy as np
@@ -12,6 +13,7 @@ from solvcon.track.kalmanfilter import (
     WGS84_GM,
     WGS84_J2,
     WGS84_SEMI_MAJOR,
+    DLC_IMU_DCM_CON_IMU,
     InertialKalmanFilter,
     quat_identity,
     quat_multiply,
@@ -36,6 +38,12 @@ def _two_body_gravity(position):
     position = np.asarray(position, dtype='float64')
     r = float(np.linalg.norm(position))
     return -WGS84_GM * position / r ** 3
+
+
+class _StubEvent:
+
+    def __init__(self, data):
+        self.data = data
 
 
 class QuaternionMathTC(unittest.TestCase):
@@ -137,6 +145,17 @@ class QuaternionMathTC(unittest.TestCase):
             np.testing.assert_allclose(
                 quat_to_dcm(rotvec_to_quat(theta)), expected, atol=1e-12,
             )
+
+
+class DlcImuConstantTC(unittest.TestCase):
+
+    def test_dcm_con_imu_orthonormal(self):
+        r = DLC_IMU_DCM_CON_IMU
+        np.testing.assert_allclose(r @ r.T, EYE3, atol=5e-4)
+
+    def test_dcm_con_imu_proper_rotation(self):
+        det = float(np.linalg.det(DLC_IMU_DCM_CON_IMU))
+        self.assertAlmostEqual(det, 1.0, delta=1e-3)
 
 
 class GravityModelTC(unittest.TestCase):
@@ -419,6 +438,61 @@ class FilterPredictTC(unittest.TestCase):
         kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
         ret = kf.predict([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
         self.assertEqual(ret.shape, (10,))
+
+
+class FigurePathTC(unittest.TestCase):
+
+    def test_file_name_prefix(self):
+        self.assertEqual(
+            kalmanfilter._figure_path("/tmp/run1"),
+            pathlib.Path("/tmp/run1_kf_predict.png"),
+        )
+
+    def test_directory_prefix(self):
+        self.assertEqual(
+            kalmanfilter._figure_path("/tmp/out/"),
+            pathlib.Path("/tmp/out/_kf_predict.png"),
+        )
+
+    def test_relative_prefix(self):
+        self.assertEqual(
+            kalmanfilter._figure_path("results"),
+            pathlib.Path("results_kf_predict.png"),
+        )
+
+
+class EventHelperTC(unittest.TestCase):
+
+    def test_initial_state_from_event(self):
+        data = {}
+        for i in (1, 2, 3):
+            data[f"truth_pos_CON_ECEF_ECEF_M[{i}]"] = float(i)
+            data[f"truth_vel_CON_ECEF_ECEF_MpS[{i}]"] = float(3 + i)
+        for i in (1, 2, 3, 4):
+            data[f"truth_quat_CON2ECEF[{i}]"] = float(6 + i)
+        state = kalmanfilter._initial_state_from_event(_StubEvent(data))
+        expected = np.arange(1.0, 11.0, dtype='float64')
+        np.testing.assert_array_equal(state, expected)
+
+    def test_imu_increments_rotate_into_con(self):
+        dv_imu = np.array([1.0, 2.0, 3.0], dtype='float64')
+        da_imu = np.array([0.1, 0.2, 0.3], dtype='float64')
+        data = {}
+        for i in (1, 2, 3):
+            data[f"DATA_DELTA_VEL[{i}]"] = dv_imu[i - 1]
+            data[f"DATA_DELTA_ANGLE[{i}]"] = da_imu[i - 1]
+        dv, da = kalmanfilter._imu_increments(_StubEvent(data))
+        np.testing.assert_array_equal(dv, DLC_IMU_DCM_CON_IMU @ dv_imu)
+        np.testing.assert_array_equal(da, DLC_IMU_DCM_CON_IMU @ da_imu)
+
+    def test_gt_pos_vel(self):
+        data = {}
+        for i in (1, 2, 3):
+            data[f"truth_pos_CON_ECEF_ECEF_M[{i}]"] = float(i)
+            data[f"truth_vel_CON_ECEF_ECEF_MpS[{i}]"] = float(3 + i)
+        p, v = kalmanfilter._gt_pos_vel(_StubEvent(data))
+        np.testing.assert_array_equal(p, [1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(v, [4.0, 5.0, 6.0])
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
