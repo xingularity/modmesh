@@ -8,6 +8,7 @@ import numpy as np
 
 from solvcon.track import kalmanfilter
 from solvcon.track.kalmanfilter import (
+    EARTH_RATE,
     WGS84_GM,
     WGS84_J2,
     WGS84_SEMI_MAJOR,
@@ -223,9 +224,201 @@ class FilterConstructionTC(unittest.TestCase):
         np.testing.assert_array_equal(kf.velocity, [4.0, 5.0, 6.0])
         np.testing.assert_array_equal(kf.quaternion, [0.0, 0.0, 0.0, 1.0])
 
+    def test_lever_arm_defaults_to_zero(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT)
+        np.testing.assert_array_equal(kf.lever_arm, ZERO3)
+
+    def test_lever_arm_stored_as_copy(self):
+        arm = np.array([0.1, 0.2, 0.3], dtype='float64')
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, lever_arm=arm)
+        arm[0] = 99.0
+        np.testing.assert_array_equal(kf.lever_arm, [0.1, 0.2, 0.3])
+
     def test_covariance_shape(self):
         kf = InertialKalmanFilter(_rest_state(), dt=DT)
         self.assertEqual(kf.covariance.shape, (10, 10))
+
+
+class FilterPredictTC(unittest.TestCase):
+
+    def test_stationary_body_stays_put(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        p0 = kf.position
+        dv = -kf.gravity(p0) * DT
+        for _ in range(50):
+            kf.predict(dv, ZERO3)
+        np.testing.assert_allclose(kf.position, p0, rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(kf.velocity, ZERO3, atol=1e-9)
+        np.testing.assert_allclose(
+            kf.quaternion, quat_identity(), atol=1e-15,
+        )
+
+    def test_free_fall_single_step(self):
+        kf = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, use_j2=False,
+        )
+        p0 = kf.position
+        g0 = _two_body_gravity(p0)
+        kf.predict(ZERO3, ZERO3)
+        np.testing.assert_allclose(kf.velocity, g0 * DT, rtol=1e-12)
+        np.testing.assert_allclose(
+            kf.position - p0, 0.5 * g0 * DT ** 2, rtol=1e-5, atol=1e-12,
+        )
+
+    def test_free_fall_two_steps(self):
+        kf = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, use_j2=False,
+        )
+        p0 = kf.position
+        g0 = _two_body_gravity(p0)
+        v1 = g0 * DT
+        p1 = p0 + 0.5 * g0 * DT ** 2
+        g1 = _two_body_gravity(p1)
+        v2 = v1 + g1 * DT
+        p2 = p1 + v1 * DT + 0.5 * g1 * DT ** 2
+        kf.predict(ZERO3, ZERO3)
+        kf.predict(ZERO3, ZERO3)
+        np.testing.assert_allclose(kf.velocity, v2, rtol=1e-10)
+        np.testing.assert_allclose(
+            kf.position - p0, p2 - p0, rtol=1e-5, atol=1e-12,
+        )
+
+    def test_commanded_acceleration_single_step(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        p0 = kf.position
+        a_cmd = np.array([0.0, 2.5, 0.0], dtype='float64')
+        dv = (a_cmd - kf.gravity(p0)) * DT
+        kf.predict(dv, ZERO3)
+        np.testing.assert_allclose(
+            kf.velocity, a_cmd * DT, rtol=1e-9, atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            kf.position - p0, 0.5 * a_cmd * DT ** 2, rtol=1e-9, atol=1e-9,
+        )
+
+    def test_pure_spin_integrates_attitude(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        dtheta = np.array([0.0, 0.0, 0.008], dtype='float64')
+        nstep = 25
+        for _ in range(nstep):
+            kf.predict(ZERO3, dtheta)
+        total = dtheta * nstep
+        angle = float(np.linalg.norm(total))
+        axis = total / angle
+        expected_dcm = (
+            np.cos(angle) * EYE3
+            + (1.0 - np.cos(angle)) * np.outer(axis, axis)
+            + np.sin(angle) * kalmanfilter._skew(axis)
+        )
+        np.testing.assert_allclose(
+            quat_to_dcm(kf.quaternion), expected_dcm, atol=1e-12,
+        )
+
+    def test_quaternion_norm_preserved(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        dtheta = np.array([0.01, -0.02, 0.015], dtype='float64')
+        for _ in range(200):
+            kf.predict(ZERO3, dtheta)
+        norm = float(np.linalg.norm(kf.quaternion))
+        self.assertAlmostEqual(norm, 1.0, places=12)
+
+    def test_earth_rest_equilibrium(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT)
+        p0 = kf.position
+        g0 = kf.gravity(p0)
+        centrifugal = np.array([
+            EARTH_RATE ** 2 * p0[0], EARTH_RATE ** 2 * p0[1], 0.0,
+        ], dtype='float64')
+        dv = (-g0 - centrifugal) * DT
+        dtheta = np.array([0.0, 0.0, EARTH_RATE * DT], dtype='float64')
+        for _ in range(20):
+            kf.predict(dv, dtheta)
+        np.testing.assert_allclose(kf.velocity, ZERO3, atol=1e-7)
+        np.testing.assert_allclose(
+            kf.quaternion, quat_identity(), atol=1e-12,
+        )
+        np.testing.assert_allclose(kf.position, p0, rtol=0.0, atol=1e-2)
+
+    def test_coriolis_deflects_moving_body(self):
+        state = _rest_state()
+        vel = 100.0
+        state[3:6] = [0.0, vel, 0.0]
+        kf = InertialKalmanFilter(state, dt=DT, include_centrifugal=False)
+        dv = -kf.gravity(kf.position) * DT
+        kf.predict(dv, ZERO3)
+        expected_vx = 2.0 * EARTH_RATE * vel * DT
+        np.testing.assert_allclose(
+            kf.velocity, [expected_vx, vel, 0.0], rtol=1e-12, atol=1e-15,
+        )
+
+    def test_centrifugal_toggle_changes_velocity(self):
+        kf_on = InertialKalmanFilter(_rest_state(), dt=DT)
+        kf_off = InertialKalmanFilter(
+            _rest_state(), dt=DT, include_centrifugal=False,
+        )
+        dv = -kf_on.gravity(kf_on.position) * DT
+        kf_on.predict(dv, ZERO3)
+        kf_off.predict(dv, ZERO3)
+        diff = kf_on.velocity - kf_off.velocity
+        expected = [EARTH_RATE ** 2 * WGS84_SEMI_MAJOR * DT, 0.0, 0.0]
+        np.testing.assert_allclose(diff, expected, rtol=1e-12, atol=1e-15)
+
+    def test_lever_arm_zero_equals_disabled(self):
+        kf_zero = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, lever_arm=ZERO3,
+        )
+        kf_none = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, lever_arm=None,
+        )
+        dv = np.array([0.1, -0.2, 0.3], dtype='float64')
+        dtheta = np.array([0.01, 0.02, -0.03], dtype='float64')
+        for _ in range(3):
+            kf_zero.predict(dv, dtheta)
+            kf_none.predict(dv, dtheta)
+        np.testing.assert_array_equal(kf_zero.state, kf_none.state)
+
+    def test_lever_arm_correction(self):
+        arm = np.array([0.1, -0.2, 0.5], dtype='float64')
+        kf_arm = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, lever_arm=arm,
+        )
+        kf_ref = InertialKalmanFilter(
+            _rest_state(), dt=DT, earth_rate=0.0, lever_arm=None,
+        )
+
+        kf_arm.predict(ZERO3, ZERO3)
+        kf_ref.predict(ZERO3, ZERO3)
+        np.testing.assert_array_equal(kf_arm.state, kf_ref.state)
+
+        dtheta = np.array([0.02, 0.04, -0.06], dtype='float64')
+        kf_arm.predict(ZERO3, dtheta)
+        kf_ref.predict(ZERO3, dtheta)
+        omega = dtheta / DT
+        correction = (
+            np.cross(omega, np.cross(omega, arm)) * DT
+            + np.cross(omega, arm)
+        )
+        np.testing.assert_allclose(
+            kf_arm.velocity - kf_ref.velocity, -correction,
+            rtol=1e-12, atol=1e-15,
+        )
+        np.testing.assert_array_equal(kf_arm.quaternion, kf_ref.quaternion)
+
+    def test_predict_returns_current_state(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        ret = kf.predict(ZERO3, ZERO3)
+        np.testing.assert_array_equal(ret, kf.state)
+
+    def test_covariance_trace_increases(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        trace0 = float(np.trace(kf.covariance))
+        kf.predict(ZERO3, ZERO3)
+        self.assertGreater(float(np.trace(kf.covariance)), trace0)
+
+    def test_accepts_python_lists(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, earth_rate=0.0)
+        ret = kf.predict([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        self.assertEqual(ret.shape, (10,))
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

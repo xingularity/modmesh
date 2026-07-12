@@ -169,9 +169,13 @@ class InertialKalmanFilter:
     """
     Strapdown Kalman-filter predictor in ECEF, wrapping ``KalmanFilterFp64``.
 
-    ``dt`` is fixed at construction time -- the BODDL-TP DLC IMU has a
-    constant sampling interval -- so the C++ filter and the ``F``/``B``
-    matrices are built exactly once.
+    Each call to :meth:`predict` consumes one IMU sample (delta-velocity and
+    delta-angle in the body frame), composes the corresponding control input
+    ``u``, and delegates the linear propagation to the C++
+    :class:`modmesh.KalmanFilterFp64` instance.  ``dt`` is fixed at
+    construction time -- the BODDL-TP DLC IMU has a constant sampling
+    interval -- so the C++ filter and the ``F``/``B`` matrices are built
+    exactly once.
 
     :ivar dt: IMU sampling interval (s) baked into ``F``.
     :vartype dt: float
@@ -195,6 +199,7 @@ class InertialKalmanFilter:
         jitter=1.0e-9,
         use_j2=True,
         include_centrifugal=True,
+        lever_arm=None,
     ):
         """
         Build the filter from an initial state.
@@ -223,6 +228,14 @@ class InertialKalmanFilter:
         :type use_j2: bool
         :param include_centrifugal: Include centrifugal acceleration.
         :type include_centrifugal: bool
+        :param lever_arm: Position of the IMU sensor in the body/CON frame
+            relative to the CON reference point (m).  When non-zero, the
+            ``predict`` step subtracts the tangential (``alpha x l``) and
+            centripetal (``omega x (omega x l)``) lever-arm accelerations
+            from the supplied IMU delta-velocity, recovering the
+            equivalent specific force at CON.  ``None`` disables the
+            correction (default).
+        :type lever_arm: numpy.ndarray or None
         """
         state = np.asarray(initial_state, dtype='float64').copy()
         if state.shape != (STATE_DIM,):
@@ -242,6 +255,14 @@ class InertialKalmanFilter:
         self.earth_rate = float(earth_rate)
         self.use_j2 = bool(use_j2)
         self.include_centrifugal = bool(include_centrifugal)
+        if lever_arm is None:
+            self.lever_arm = np.zeros(3, dtype='float64')
+        else:
+            self.lever_arm = np.asarray(
+                lever_arm, dtype='float64',
+            ).reshape(3).copy()
+
+        self._prev_omega_body = None
 
         # Bake the dt-dependent linear pieces of the strapdown dynamics
         # into F now that dt is fixed
@@ -338,5 +359,69 @@ class InertialKalmanFilter:
             base * y * (1.0 - c * (5.0 * zr2 - 1.0)),
             base * z * (1.0 - c * (5.0 * zr2 - 3.0)),
         ], dtype='float64')
+
+    def predict(self, delta_vel_body, delta_angle_body):
+        """
+        Run one predict step using IMU delta-velocity and delta-angle.
+
+        :param delta_vel_body: Integrated specific force over ``dt`` in the
+            body frame (m/s), shape ``(3,)``.
+        :type delta_vel_body: numpy.ndarray
+        :param delta_angle_body: Integrated angular rate over ``dt`` in the
+            body frame (rad), shape ``(3,)``.
+        :type delta_angle_body: numpy.ndarray
+        :return: Updated 10-element state vector (copy).
+        :rtype: numpy.ndarray
+        """
+        dt = self.dt
+        delta_vel_body = np.asarray(
+            delta_vel_body, dtype='float64',
+        ).reshape(3)
+        delta_angle_body = np.asarray(
+            delta_angle_body, dtype='float64',
+        ).reshape(3)
+
+        # Lever-arm correction
+        omega = delta_angle_body / dt
+        if np.any(self.lever_arm):
+            if self._prev_omega_body is None:
+                delta_omega = np.zeros(3, dtype='float64')
+            else:
+                delta_omega = omega - self._prev_omega_body
+            centripetal = (
+                np.cross(omega, np.cross(omega, self.lever_arm)) * dt
+            )
+            tangential = np.cross(delta_omega, self.lever_arm)
+            delta_vel_body = delta_vel_body - centripetal - tangential
+        self._prev_omega_body = omega
+
+        x_k = self.state
+        p_k = x_k[0:3]
+        q_k = x_k[6:10]
+
+        dcm_be = quat_to_dcm(q_k)
+        dcm_eb = dcm_be.T
+        omega_ie = np.array([0.0, 0.0, self.earth_rate], dtype='float64')
+
+        dv_ecef = dcm_be @ delta_vel_body
+        g = self.gravity(p_k)
+        dv_grav = dv_ecef + g * dt
+
+        delta_theta_eb_body = delta_angle_body - dcm_eb @ omega_ie * dt
+
+        dq = rotvec_to_quat(-delta_theta_eb_body)
+        q_new = quat_multiply(q_k, dq)
+        q_new /= np.linalg.norm(q_new)
+
+        # ``v*dt``, Coriolis, and the linear centrifugal coupling are
+        # already applied by ``F x_k``; ``u`` only carries the residual
+        # state-dependent pieces.
+        u = np.zeros(CONTROL_DIM, dtype='float64')
+        u[0:3] = 0.5 * dt * dv_grav
+        u[3:6] = dv_grav
+        u[6:10] = q_new - q_k
+
+        self.filter.predict(SimpleArrayFloat64(array=u))
+        return self.state
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
