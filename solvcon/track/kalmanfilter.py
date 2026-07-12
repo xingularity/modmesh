@@ -25,12 +25,48 @@
 # EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """
-Quaternion utilities for strapdown inertial navigation, using the
-Breckenridge convention (``i^2 = j^2 = k^2 = -1``, ``ijk = +1``) with
-the scalar component stored last: ``q = [q_v0, q_v1, q_v2, q_s]``.
+Kalman filter for strapdown inertial navigation in the Earth-centered
+Earth-fixed (ECEF) frame.
+
+This module is tailored to the Blue Origin Deorbit, Descent, and Landing
+Tipping Point (BODDL-TP) NASA dataset.
+
+The propagated state vector is
+
+    x = [p_x, p_y, p_z, v_x, v_y, v_z, q_v0, q_v1, q_v2, q_s]   (shape 10,)
+
+and the covariance is the 10x10 covariance of this same state.
 """
 
 import numpy as np
+
+from .. import SimpleArrayFloat64
+from .. import KalmanFilterFp64
+
+
+__all__ = [
+    "EARTH_RATE",
+    "WGS84_GM",
+    "WGS84_SEMI_MAJOR",
+    "WGS84_J2",
+    "InertialKalmanFilter",
+]
+
+
+EARTH_RATE = 7.2921150e-5
+"""Earth sidereal rotation rate (rad/s)."""
+
+WGS84_GM = 3.986004418e14
+"""WGS-84 Earth gravitational constant (m^3/s^2)."""
+
+WGS84_SEMI_MAJOR = 6378137.0
+"""WGS-84 equatorial radius (m)."""
+
+WGS84_J2 = 1.0826267e-3
+"""WGS-84 second zonal harmonic (dimensionless)."""
+
+STATE_DIM = 10
+CONTROL_DIM = 10
 
 
 def _skew(v):
@@ -127,5 +163,180 @@ def rotvec_to_quat(theta):
         axis[2] * sin_half,
         np.cos(half),
     ], dtype='float64')
+
+
+class InertialKalmanFilter:
+    """
+    Strapdown Kalman-filter predictor in ECEF, wrapping ``KalmanFilterFp64``.
+
+    ``dt`` is fixed at construction time -- the BODDL-TP DLC IMU has a
+    constant sampling interval -- so the C++ filter and the ``F``/``B``
+    matrices are built exactly once.
+
+    :ivar dt: IMU sampling interval (s) baked into ``F``.
+    :vartype dt: float
+    :ivar earth_rate: Earth rotation rate (rad/s).
+    :vartype earth_rate: float
+    :ivar use_j2: Whether to include the J2 term in the gravity model.
+    :vartype use_j2: bool
+    :ivar include_centrifugal: Whether to include the centrifugal term.
+    :vartype include_centrifugal: bool
+    :ivar filter: Underlying C++ Kalman filter.
+    :vartype filter: modmesh.KalmanFilterFp64
+    """
+
+    def __init__(
+        self,
+        initial_state,
+        dt,
+        earth_rate=EARTH_RATE,
+        process_noise=1.0e-3,
+        measurement_noise=1.0,
+        jitter=1.0e-9,
+        use_j2=True,
+        include_centrifugal=True,
+    ):
+        """
+        Build the filter from an initial state.
+
+        :param initial_state: Initial 10-element state ``[p, v, q]`` where
+            ``q`` is the Breckenridge body-to-ECEF quaternion with scalar
+            last.  Must be non-zero in its quaternion slice.
+        :type initial_state: numpy.ndarray
+        :param dt: IMU sampling interval (s).  Must be strictly positive.
+            Baked into ``F`` so the C++ filter only needs to be
+            constructed once.
+        :type dt: float
+        :param earth_rate: Scalar Earth rotation rate (rad/s).
+        :type earth_rate: float
+        :param process_noise: Process noise standard deviation forwarded to
+            ``KalmanFilterFp64`` (``Q = process_noise**2 * I``).
+        :type process_noise: float
+        :param measurement_noise: Measurement noise standard deviation; the
+            predict-only workflow does not use it but the C++ constructor
+            requires a value.
+        :type measurement_noise: float
+        :param jitter: Numerical jitter added to the innovation covariance
+            by the C++ filter during updates.
+        :type jitter: float
+        :param use_j2: Include the J2 zonal term in the gravity model.
+        :type use_j2: bool
+        :param include_centrifugal: Include centrifugal acceleration.
+        :type include_centrifugal: bool
+        """
+        state = np.asarray(initial_state, dtype='float64').copy()
+        if state.shape != (STATE_DIM,):
+            raise ValueError(
+                f"initial_state must have shape ({STATE_DIM},), "
+                f"got {state.shape}"
+            )
+        qnorm = float(np.linalg.norm(state[6:10]))
+        if qnorm == 0.0:
+            raise ValueError("initial quaternion has zero norm")
+        state[6:10] /= qnorm
+
+        dt = float(dt)
+        if dt <= 0.0:
+            raise ValueError("dt must be strictly positive")
+        self.dt = dt
+        self.earth_rate = float(earth_rate)
+        self.use_j2 = bool(use_j2)
+        self.include_centrifugal = bool(include_centrifugal)
+
+        # Bake the dt-dependent linear pieces of the strapdown dynamics
+        # into F now that dt is fixed
+        f_matrix = np.eye(STATE_DIM, dtype='float64')
+        f_matrix[0:3, 3:6] = dt * np.eye(3, dtype='float64')
+        omega_ie_skew = np.array([
+            [0.0, -self.earth_rate, 0.0],
+            [self.earth_rate, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ], dtype='float64')
+        f_matrix[3:6, 3:6] += -2.0 * omega_ie_skew * dt
+        if self.include_centrifugal:
+            omega_sq = self.earth_rate * self.earth_rate
+            cf = np.array([omega_sq, omega_sq, 0.0], dtype='float64')
+            f_matrix[3:6, 0:3] += np.diag(cf) * dt
+        self._f_matrix = f_matrix
+        self._b_matrix = np.eye(STATE_DIM, CONTROL_DIM, dtype='float64')
+
+        h_sa = SimpleArrayFloat64([1, STATE_DIM])
+
+        self.filter = KalmanFilterFp64(
+            x=SimpleArrayFloat64(array=state),
+            f=SimpleArrayFloat64(array=self._f_matrix),
+            b=SimpleArrayFloat64(array=self._b_matrix),
+            h=h_sa,
+            process_noise=float(process_noise),
+            measurement_noise=float(measurement_noise),
+            jitter=float(jitter),
+        )
+
+    @property
+    def state(self):
+        """
+        Return a copy of the current 10-element mean state vector.
+
+        :return: Array ``[p (3), v (3), q (4)]``.
+        :rtype: numpy.ndarray
+        """
+        return self.filter.state.ndarray.copy()
+
+    @property
+    def covariance(self):
+        """
+        Return a copy of the current 10x10 state covariance matrix.
+
+        :return: Covariance matrix.
+        :rtype: numpy.ndarray
+        """
+        return self.filter.covariance.ndarray.copy()
+
+    @property
+    def position(self):
+        """Position vector in ECEF (m)."""
+        return self.state[0:3]
+
+    @property
+    def velocity(self):
+        """Velocity vector in ECEF (m/s)."""
+        return self.state[3:6]
+
+    @property
+    def quaternion(self):
+        """Body-to-ECEF quaternion ``[v0, v1, v2, s]``."""
+        return self.state[6:10]
+
+    def gravity(self, position):
+        """
+        Evaluate ECEF gravitational acceleration at ``position``.
+
+        The model is two-body gravity plus an optional J2 zonal-harmonic
+        term.  The centrifugal acceleration is not included here because
+        that term is handled by the linear part of ``F``.
+
+        :param position: ECEF position vector (m).
+        :type position: numpy.ndarray
+        :return: Gravitational acceleration in ECEF (m/s^2).
+        :rtype: numpy.ndarray
+        """
+        position = np.asarray(position, dtype='float64')
+        r = float(np.linalg.norm(position))
+        if r <= 0.0:
+            return np.zeros(3, dtype='float64')
+
+        x, y, z = position
+        base = -WGS84_GM / (r ** 3)
+        if not self.use_j2:
+            return base * position
+
+        zr2 = (z / r) ** 2
+        ar2 = (WGS84_SEMI_MAJOR / r) ** 2
+        c = 1.5 * WGS84_J2 * ar2
+        return np.array([
+            base * x * (1.0 - c * (5.0 * zr2 - 1.0)),
+            base * y * (1.0 - c * (5.0 * zr2 - 1.0)),
+            base * z * (1.0 - c * (5.0 * zr2 - 3.0)),
+        ], dtype='float64')
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:

@@ -8,6 +8,10 @@ import numpy as np
 
 from solvcon.track import kalmanfilter
 from solvcon.track.kalmanfilter import (
+    WGS84_GM,
+    WGS84_J2,
+    WGS84_SEMI_MAJOR,
+    InertialKalmanFilter,
     quat_identity,
     quat_multiply,
     quat_to_dcm,
@@ -15,8 +19,22 @@ from solvcon.track.kalmanfilter import (
 )
 
 
+DT = 0.02
 ZERO3 = np.zeros(3, dtype='float64')
 EYE3 = np.eye(3, dtype='float64')
+
+
+def _rest_state():
+    state = np.zeros(10, dtype='float64')
+    state[0] = WGS84_SEMI_MAJOR
+    state[9] = 1.0
+    return state
+
+
+def _two_body_gravity(position):
+    position = np.asarray(position, dtype='float64')
+    r = float(np.linalg.norm(position))
+    return -WGS84_GM * position / r ** 3
 
 
 class QuaternionMathTC(unittest.TestCase):
@@ -118,6 +136,96 @@ class QuaternionMathTC(unittest.TestCase):
             np.testing.assert_allclose(
                 quat_to_dcm(rotvec_to_quat(theta)), expected, atol=1e-12,
             )
+
+
+class GravityModelTC(unittest.TestCase):
+
+    def test_two_body_equator_value(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, use_j2=False)
+        g = kf.gravity([WGS84_SEMI_MAJOR, 0.0, 0.0])
+        expected = -WGS84_GM / WGS84_SEMI_MAJOR ** 2
+        np.testing.assert_allclose(g, [expected, 0.0, 0.0], rtol=1e-14)
+
+    def test_two_body_general_position(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, use_j2=False)
+        p = np.array([3.0e6, -4.0e6, 2.5e6], dtype='float64')
+        np.testing.assert_allclose(
+            kf.gravity(p), _two_body_gravity(p), rtol=1e-14,
+        )
+
+    def test_j2_equator_scale(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, use_j2=True)
+        g = kf.gravity([WGS84_SEMI_MAJOR, 0.0, 0.0])
+        expected_x = (
+            -WGS84_GM / WGS84_SEMI_MAJOR ** 2 * (1.0 + 1.5 * WGS84_J2)
+        )
+        np.testing.assert_allclose(
+            g, [expected_x, 0.0, 0.0], rtol=1e-12, atol=1e-15,
+        )
+
+    def test_j2_pole_scale(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT, use_j2=True)
+        g = kf.gravity([0.0, 0.0, WGS84_SEMI_MAJOR])
+        expected_z = (
+            -WGS84_GM / WGS84_SEMI_MAJOR ** 2 * (1.0 - 3.0 * WGS84_J2)
+        )
+        np.testing.assert_allclose(
+            g, [0.0, 0.0, expected_z], rtol=1e-12, atol=1e-15,
+        )
+
+    def test_zero_position_returns_zero(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT)
+        np.testing.assert_array_equal(kf.gravity(ZERO3), ZERO3)
+
+
+class FilterConstructionTC(unittest.TestCase):
+
+    def test_rejects_wrong_state_shape(self):
+        with self.assertRaisesRegex(
+            ValueError, "initial_state must have shape",
+        ):
+            InertialKalmanFilter(np.zeros(9, dtype='float64'), dt=DT)
+
+    def test_rejects_zero_quaternion(self):
+        with self.assertRaisesRegex(ValueError, "zero norm"):
+            InertialKalmanFilter(np.zeros(10, dtype='float64'), dt=DT)
+
+    def test_rejects_zero_dt(self):
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            InertialKalmanFilter(_rest_state(), dt=0.0)
+
+    def test_rejects_negative_dt(self):
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            InertialKalmanFilter(_rest_state(), dt=-DT)
+
+    def test_normalizes_initial_quaternion(self):
+        state = _rest_state()
+        state[6:10] = [0.0, 3.0, 0.0, 4.0]
+        kf = InertialKalmanFilter(state, dt=DT)
+        np.testing.assert_allclose(
+            kf.quaternion, [0.0, 0.6, 0.0, 0.8], rtol=1e-15,
+        )
+
+    def test_does_not_mutate_input_state(self):
+        state = _rest_state()
+        state[6:10] = [0.0, 3.0, 0.0, 4.0]
+        before = state.copy()
+        InertialKalmanFilter(state, dt=DT)
+        np.testing.assert_array_equal(state, before)
+
+    def test_state_roundtrip(self):
+        state = np.array(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 1.0],
+            dtype='float64',
+        )
+        kf = InertialKalmanFilter(state, dt=DT)
+        np.testing.assert_array_equal(kf.position, [1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(kf.velocity, [4.0, 5.0, 6.0])
+        np.testing.assert_array_equal(kf.quaternion, [0.0, 0.0, 0.0, 1.0])
+
+    def test_covariance_shape(self):
+        kf = InertialKalmanFilter(_rest_state(), dt=DT)
+        self.assertEqual(kf.covariance.shape, (10, 10))
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
